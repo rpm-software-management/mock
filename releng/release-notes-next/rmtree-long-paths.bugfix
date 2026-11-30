@@ -1,0 +1,1 @@
+Fix chroot cleanup failing with ENAMETOOLONG when a directory tree contains paths longer than PATH_MAX.
