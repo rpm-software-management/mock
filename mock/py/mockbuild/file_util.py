@@ -76,12 +76,36 @@ def _recursive_rmtree(path, selinux, exclude):  # pylint: disable=too-many-state
     retry up to 10 times with a 2-second delay between attempts. For SELinux-related
     permission issues, it attempts to remove immutable attributes using `chattr`.
 
+    Entries are removed relative to directory file descriptors, so a tree deeper than
+    PATH_MAX can be removed as well.  SELinux immutable-file recovery still runs
+    `chattr` with a full path.
+
     Args:
         path (str): The root path of the directory tree to remove. Must be a valid directory.
         selinux (bool): If True, enables special handling for SELinux-related permission issues
             by attempting to remove immutable attributes via `chattr -R -i`.
         exclude (set or list): A collection of file or directory paths (as strings) to exclude
             from deletion. Matching is exact using full path comparison."""
+    _rmtree_at(path, None, None, selinux, exclude)
+
+
+def _open_dir(path, parent_fd, name):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    if parent_fd is None:
+        return os.open(path, flags)
+    return os.open(name, flags, dir_fd=parent_fd)
+
+
+def _scandir_argument(dir_fd):
+    # os.scandir() accepts a file descriptor only since Python 3.7.
+    if os.scandir in os.supports_fd:
+        return dir_fd
+    return f"/proc/self/fd/{dir_fd}"
+
+
+def _rmtree_at(path, parent_fd, name, selinux, exclude):
+    # pylint: disable=too-many-branches,too-many-locals,too-many-statements
+    """Remove the directory at `path`, which is `name` relative to `parent_fd`."""
     try_again = True
     retries = 10
     failed_to_handle = False
@@ -89,27 +113,44 @@ def _recursive_rmtree(path, selinux, exclude):  # pylint: disable=too-many-state
     while try_again:
         try_again = False
         try:
-            # To avoid holding the directory's FD during recursive traversal, we will
-            # defer processing directories until after the current directory is closed
-            dirs = []
-            with os.scandir(path) as it:
-                for entry in it:
-                    fullname = entry.path
-                    if fullname not in exclude:
-                        if entry.is_dir(follow_symlinks=False):
-                            dirs.append(fullname)
-                        else:
-                            os.remove(fullname)
-            for fullname in dirs:
+            dir_fd = _open_dir(path, parent_fd, name)
+            try:
+                # To avoid holding directory FDs during recursive traversal, we will
+                # defer processing directories until after the current directory is closed
+                dirs = []
+                with os.scandir(_scandir_argument(dir_fd)) as it:
+                    for entry in it:
+                        fullname = os.path.join(path, entry.name)
+                        if fullname not in exclude:
+                            if entry.is_dir(follow_symlinks=False):
+                                dirs.append(entry.name)
+                            else:
+                                os.remove(entry.name, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+            for child in dirs:
+                child_path = os.path.join(path, child)
                 try:
-                    _recursive_rmtree(fullname, selinux, exclude)
+                    try:
+                        _rmtree_at(child_path, None, None, selinux, exclude)
+                    except OSError as e:
+                        if e.errno != errno.ENAMETOOLONG:
+                            raise
+                        child_fd = _open_dir(path, parent_fd, name)
+                        try:
+                            _rmtree_at(child_path, child_fd, child, selinux, exclude)
+                        finally:
+                            os.close(child_fd)
                 except OSError as e:
                     if e.errno in (errno.EPERM, errno.EACCES, errno.EBUSY):
                         # we already tried handling this on lower level and failed,
                         # there's no point in trying again now
                         failed_to_handle = True
                     raise
-            os.rmdir(path)
+            if parent_fd is None:
+                os.rmdir(path)
+            else:
+                os.rmdir(name, dir_fd=parent_fd)
         except OSError as e:
             if failed_to_handle:
                 raise
