@@ -62,83 +62,222 @@ def rmtree(path, selinux=False, exclude=()):
         raise OSError("Cannot call rmtree on a symbolic link: %s" % path)
     if path in exclude:
         return
-    _recursive_rmtree(path, selinux, exclude)
+    _rmtree(path, selinux, exclude)
 
 
-def _recursive_rmtree(path, selinux, exclude):  # pylint: disable=too-many-statements
-    """Recursively remove a directory tree, with support for retries and SELinux-related issues.
+class _RmtreeDir:
+    """One directory on the removal stack."""
 
-    This function attempts to remove a directory and all its contents, handling common
-    filesystem errors gracefully. It supports retry mechanisms for transient errors,
-    exclusion of specific paths from deletion, and special handling for SELinux attributes.
+    __slots__ = ("path", "name", "st", "parent_st", "children")
 
-    If removal fails due to permission, access, or busy device errors, the function may
-    retry up to 10 times with a 2-second delay between attempts. For SELinux-related
-    permission issues, it attempts to remove immutable attributes using `chattr`.
+    def __init__(self, path, name, st, parent_st):
+        self.path = path
+        self.name = name
+        self.st = st
+        self.parent_st = parent_st
+        self.children = None
 
-    Args:
-        path (str): The root path of the directory tree to remove. Must be a valid directory.
-        selinux (bool): If True, enables special handling for SELinux-related permission issues
-            by attempting to remove immutable attributes via `chattr -R -i`.
-        exclude (set or list): A collection of file or directory paths (as strings) to exclude
-            from deletion. Matching is exact using full path comparison."""
-    try_again = True
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+
+
+def _chattr_immutable(path):
+    """Clear immutable attributes so that removing the tree can be retried."""
+    # "--" keeps a relative name such as "-bogus" from being read as an option.
+    subprocess.run(["chattr", "-R", "-i", "--", path], check=False)
+
+
+def _enter_dir(path, expected_st=None):
+    """Enter a directory without following its final symlink.
+
+    When expected_st is given, abort unless the opened directory is the one it
+    describes; nothing is entered in that case.
+    """
+    fd = os.open(path, _DIR_FLAGS)
+    try:
+        st = os.fstat(fd)
+        if expected_st is not None:
+            if (st.st_dev, st.st_ino) != (expected_st.st_dev, expected_st.st_ino):
+                raise OSError(errno.ESTALE,
+                              f"directory moved while entering {path}")
+        # Enter by descriptor; a concurrent replacement of the path cannot
+        # redirect the walk elsewhere.
+        os.fchdir(fd)
+    finally:
+        os.close(fd)
+    return st
+
+
+def _rmtree_remove_files(path, selinux, exclude):
+    """Remove the non-directory entries of the current directory.
+
+    Returns:
+        list: (name, stat) pairs of the child directories to visit.
+    """
     retries = 10
-    failed_to_handle = False
     failed_filename = None
-    while try_again:
-        try_again = False
+    while True:
         try:
-            # To avoid holding the directory's FD during recursive traversal, we will
-            # defer processing directories until after the current directory is closed
             dirs = []
-            with os.scandir(path) as it:
+            # Scan "." so entry names stay short even when the tree is deeper
+            # than PATH_MAX.
+            with os.scandir(".") as it:
                 for entry in it:
-                    fullname = entry.path
-                    if fullname not in exclude:
-                        if entry.is_dir(follow_symlinks=False):
-                            dirs.append(fullname)
-                        else:
-                            os.remove(fullname)
-            for fullname in dirs:
-                try:
-                    _recursive_rmtree(fullname, selinux, exclude)
-                except OSError as e:
-                    if e.errno in (errno.EPERM, errno.EACCES, errno.EBUSY):
-                        # we already tried handling this on lower level and failed,
-                        # there's no point in trying again now
-                        failed_to_handle = True
-                    raise
-            os.rmdir(path)
+                    fullname = os.path.join(path, entry.name)
+                    if fullname in exclude:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        # Remember the identity so _enter_dir() can verify that
+                        # the entry was not replaced before it is opened.
+                        dirs.append((entry.name,
+                                     entry.stat(follow_symlinks=False)))
+                    else:
+                        # Remove relative to the current directory; no full path
+                        # is built, so long trees keep working.
+                        os.remove(entry.name)
+            return dirs
         except OSError as e:
-            if failed_to_handle:
-                raise
-            if e.errno == errno.ENOENT:  # no such file or directory
-                pass
-            elif e.errno == errno.ENOTEMPTY:  # there's something left
-                if exclude:  # but it is excluded
-                    pass
-                else:  # likely during Ctrl+C something additional data
-                    try_again = True
-                    retries -= 1
-                    if retries <= 0:
-                        raise
-                    time.sleep(2)
-            elif selinux and (e.errno == errno.EPERM or e.errno == errno.EACCES):
-                try_again = True
-                if failed_filename == e.filename:
+            if e.errno == errno.ENOENT:
+                return []
+            if e.errno == errno.EBUSY:
+                retries -= 1
+                if retries <= 0:
+                    raise
+                getLog().debug("retrying failed tree remove after sleeping a bit")
+                time.sleep(2)
+            elif selinux and e.errno in (errno.EPERM, errno.EACCES):
+                if e.filename == failed_filename:
                     raise
                 failed_filename = e.filename
-                os.system("chattr -R -i %s" % path)
+                # chattr needs the current directory, not a path that may exceed
+                # PATH_MAX.
+                _chattr_immutable(".")
+            else:
+                raise
+
+
+def _rmtree_empty_dir(path, selinux, exclude):
+    """Empty the current directory and return the child directories to visit."""
+    retries = 10
+    while True:
+        dirs = _rmtree_remove_files(path, selinux, exclude)
+        if dirs:
+            return dirs
+        # A file can be created between the scan and the rmdir; rescan before
+        # giving up so a transient writer does not leave the tree half removed.
+        remaining = os.listdir(".")
+        if not remaining:
+            return []
+        # Entries skipped through `exclude` may be the only ones left; the final
+        # rmdir accepts ENOTEMPTY in that case.
+        if exclude:
+            return []
+        retries -= 1
+        if retries <= 0:
+            raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), path)
+        time.sleep(2)
+
+
+def _rmdir(path, selinux, exclude):
+    """Remove `path` relative to the current directory, with the usual retries."""
+    retries = 10
+    failed_filename = None
+    while True:
+        try:
+            # The argument is relative to the current directory, so it never
+            # grows past PATH_MAX while the tree is cleaned up.
+            os.rmdir(path)
+            return
+        except OSError as e:
+            if e.errno == errno.ENOENT:
+                return
+            if e.errno == errno.ENOTEMPTY:
+                # Entries kept through `exclude` make ENOTEMPTY expected.
+                if exclude:
+                    return
+                retries -= 1
+                if retries <= 0:
+                    raise
+                getLog().debug("retrying failed tree remove after sleeping a bit")
+                time.sleep(2)
             elif e.errno == errno.EBUSY:
                 retries -= 1
                 if retries <= 0:
                     raise
-                try_again = True
                 getLog().debug("retrying failed tree remove after sleeping a bit")
                 time.sleep(2)
+            elif selinux and e.errno in (errno.EPERM, errno.EACCES):
+                if e.filename == failed_filename:
+                    raise
+                failed_filename = e.filename
+                _chattr_immutable(path)
             else:
                 raise
+
+
+def _rmtree(path, selinux, exclude):
+    """Remove a directory tree while walking it through the process directory.
+
+    Every directory is entered relative to its parent, so neither a descriptor per
+    level nor a path longer than PATH_MAX is needed.  The identity of a directory
+    is checked against the recorded one when entering it, and the identity of the
+    parent is checked after climbing back with chdir(".."), so a concurrently
+    renamed ancestor aborts the removal instead of making us delete entries in an
+    unrelated directory.
+    """
+    # Keep the caller's working directory open: cleanup can remove its pathname,
+    # and fchdir() still restores it through the descriptor.
+    orig_cwd_fd = os.open(".", _DIR_FLAGS)
+    try:
+        # Resolve the name before entering the tree; realpath() applies to the
+        # caller's working directory, not to the directory we are about to enter.
+        root_name = os.path.basename(os.path.realpath(path))
+        try:
+            # Open the path as given so intermediate symlinks and ".." resolve
+            # exactly as the caller expects.
+            root_st = _enter_dir(path)
+        except OSError as e:
+            if e.errno == errno.ENOENT:
+                return
+            raise
+        # The root is the only directory not entered through its parent, so its
+        # parent identity has to be recorded here for the final climb.
+        parent_st = os.stat("..")
+
+        current = _RmtreeDir(path, None, root_st, parent_st)
+        stack = []
+        while True:
+            if current.children is None:
+                current.children = _rmtree_empty_dir(current.path, selinux,
+                                                     exclude)
+            if current.children:
+                name, entry_st = current.children.pop()
+                child_path = os.path.join(current.path, name)
+                try:
+                    child_st = _enter_dir(name, entry_st)
+                except OSError as e:
+                    if e.errno == errno.ENOENT:
+                        continue
+                    raise
+                stack.append(current)
+                current = _RmtreeDir(child_path, name, child_st, current.st)
+                continue
+
+            _enter_dir("..", current.parent_st)
+            if current.name is None:
+                # The root frame has no entry name in its parent; it is removed
+                # below by the name resolved before the walk.
+                break
+            _rmdir(current.name, selinux, exclude)
+            current = stack.pop()
+
+        if root_name:
+            _rmdir(root_name, selinux, exclude)
+    finally:
+        try:
+            os.fchdir(orig_cwd_fd)
+        finally:
+            os.close(orig_cwd_fd)
 
 
 def is_in_dir(path, directory):
