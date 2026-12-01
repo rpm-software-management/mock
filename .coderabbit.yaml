@@ -15,12 +15,22 @@ reviews:
   # Do not append a whimsical poem to each review.
   poem: false
 
-  # After this many pushes (not individual commits) that trigger an
-  # incremental review, CodeRabbit pauses and stops reviewing automatically.
-  # The initial full-PR review is not counted.  To resume reviewing after
-  # the pause, post a PR comment: @coderabbitai review
+  # Review every push without pausing, instead of waiting for someone to
+  # post a PR comment: @coderabbitai resume
   auto_review:
-    auto_pause_after_reviewed_commits: 1
+    auto_pause_after_reviewed_commits: 0
+
+  # Each push restarts the CI, so report the findings in one go instead of
+  # one per push.
+  path_instructions:
+    - path: "**"
+      instructions: >-
+        Report all the issues you find in a single review. When you flag a
+        problem, look for the same problem in the rest of the pull request
+        and report every occurrence together, and check that the fix you
+        suggest does not introduce a new issue. In later reviews, do not
+        raise new concerns about code that did not change since your
+        previous review, unless it is a bug that you missed.
 
   # Collapse the per-file walkthrough section so it does not dominate the
   # review comment.
@@ -28,3 +38,20 @@ reviews:
 
   # Do not generate sequence diagrams for changed code paths.
   sequence_diagrams: false
+
+  # Keep the walkthrough short.
+  changed_files_summary: false
+  estimate_code_review_effort: false
+  related_issues: false
+  related_prs: false
+  suggested_labels: false
+  suggested_reviewers: false
+  in_progress_fortune: false
+
+  # No docstring coverage warning, and no offer to generate unit tests.
+  pre_merge_checks:
+    docstrings:
+      mode: "off"
+  finishing_touches:
+    unit_tests:
+      enabled: false
