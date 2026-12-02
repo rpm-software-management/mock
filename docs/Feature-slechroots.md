@@ -45,7 +45,7 @@ config_opts['suse_subscription_regcode'] = '<REGISTRATION_CODE>'
 
 Don't pass the registration code with `--config-opts` on the command line, where it is visible to other users in the process list, stays in the shell history and is written to the mock logs.
 
-The access tokens or credentials end up only in the chroot's `dnf.conf` and in the saved repositories in the cache directory. Mock writes both with mode `0600`, so the build user can't read them.
+Mock writes the access tokens or credentials to the chroot's `dnf.conf`, which is readable by anyone who can access the chroot. Mock doesn't isolate the builds from the users of the system, so build SLES only on systems where you trust everyone who can access them.
 
 ### Extensions and modules
 
