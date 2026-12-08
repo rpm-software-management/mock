@@ -24,3 +24,7 @@ to be used.
 The `unbreq` plugin now works correctly when multiple SRPMs are built in a
 single Mock invocation.  The collected state is reset for each build and the
 plugin no longer runs while the chroot for the next build is initialized.
+
+An error in the `unbreq` plugin after a package manager run no longer hides
+the original package manager error or aborts the build; the plugin is
+disabled for the rest of the build instead.

@@ -367,17 +367,11 @@ class Unbreq:
         ).rstrip().split(",")
 
     @traceLog()
-    def _PostYumHook(self) -> None:
+    def collect_buildrequires_and_reset_times(self) -> None:
         """
-        This is called multiple times, but only this hook catches the potential
-        temporary SRPM containing dynamically generated BuildRequires.
-        We simply collect them every time this hook is invoked.
+        Collect BuildRequires from the SRPMs in the chroot, find their providers
+        and reset the a/m-times of the files owned by them.
         """
-        if not self.enabled:
-            return
-
-        getLog().info("enabled unbreq plugin (postyum)")
-
         srpm_dir = self.buildroot.make_chroot_path(self.buildroot.builddir, "SRPMS")
         with self.do_with_chroot():
             for srpm in os.scandir(srpm_dir):
@@ -392,6 +386,26 @@ class Unbreq:
                     self.buildroot.rootdir, ",".join(self.mount_options)
                 )
                 self.set_br_files_am_time()
+
+    @traceLog()
+    def _PostYumHook(self) -> None:
+        """
+        This is called multiple times, but only this hook catches the potential
+        temporary SRPM containing dynamically generated BuildRequires.
+        We simply collect them every time this hook is invoked.
+        """
+        if not self.enabled:
+            return
+
+        getLog().info("enabled unbreq plugin (postyum)")
+
+        # This hook runs in a `finally` block of the package manager execution, an exception raised here would hide
+        # the original error.  Disable the plugin instead because its results would be incomplete.
+        try:
+            self.collect_buildrequires_and_reset_times()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            getLog().warning("unbreq plugin: disabled because of an error in the postyum hook: %s", exc)
+            self.enabled = False
 
     @traceLog()
     def _PostBuildHook(self) -> None:
