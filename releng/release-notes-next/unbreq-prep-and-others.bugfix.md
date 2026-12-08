@@ -15,3 +15,8 @@ already handled and initializes each file only once.
 The `unbreq` plugin now remembers the packages, not the file paths, whose
 access/modification times were already initialized.  Files of a package that
 is upgraded during the build now have their times initialized as well.
+
+The `unbreq` plugin now initializes the access/modification times of files
+on every filesystem not mounted with `noatime`, not only on `relatime` ones.
+Previously, on `strictatime` mounts, all installed `BuildRequires` appeared
+to be used.

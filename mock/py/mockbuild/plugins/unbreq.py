@@ -378,10 +378,13 @@ class Unbreq:
             for srpm in os.scandir(srpm_dir):
                 self.get_buildrequires(srpm.path)
             self.buildrequires_providers = self.get_buildrequires_providers(self.buildrequires_deptype.keys())
-            if "relatime" in self.mount_options:
+            # Without `noatime` the access times of installed files are either not updated on access (`relatime`)
+            # or equal to the installation time, which is later than `self.min_time` (`strictatime`).
+            # Resetting them makes the comparison with `self.min_time` meaningful in both cases.
+            if "noatime" not in self.mount_options:
                 getLog().info(
-                    "unbreq plugin: detected 'relatime' mount option, setting access times of files under %s to 0",
-                    self.buildroot.rootdir
+                    "unbreq plugin: setting access times of files under %s to 0 (mount options: %s)",
+                    self.buildroot.rootdir, ",".join(self.mount_options)
                 )
                 self.set_br_files_am_time()
 
