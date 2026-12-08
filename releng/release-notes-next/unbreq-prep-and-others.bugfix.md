@@ -1,0 +1,13 @@
+When a `.spec` file contains a `%generate_buildrequires` section following the
+`%prep` section, the `unbreq` plugin would only initialize the access/modification
+times of files belonging to installed `BuildRequires` providers after
+`%generate_buildrequires`, because only then would the full set be known.
+
+This would cause file accesses from steps invoked in the `%prep` section to
+not be detected by the plugin.
+
+The plugin now collects the `BuildRequires` and resets the a/m-times after every
+package manager run, so the files of the statically required packages are
+initialized before `%prep` and the files of dynamically required packages
+right after they are installed.  The plugin remembers which files were
+already handled and initializes each file only once.

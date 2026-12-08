@@ -77,6 +77,7 @@ class Unbreq:
                 f"`exclude_accessed_files` to be a list, but was {type(config_exclude_accessed_files)}"
             )
         self.exclude_accessed_files = [re.compile(r) for r in config_exclude_accessed_files]
+        self.touched_files: set[str] = set()
         self.accessed_files = AtimeDict()
         self.mount_options: list[str] = []
         self.rpm_files: dict[str, list[str]] = {}
@@ -86,7 +87,6 @@ class Unbreq:
 
         plugins.add_hook("earlyprebuild", self._EarlyPrebuildHook)
         plugins.add_hook("postyum", self._PostYumHook)
-        plugins.add_hook("postdeps", self._PostDepsHook)
         plugins.add_hook("postbuild", self._PostBuildHook)
 
     @traceLog()
@@ -311,17 +311,19 @@ class Unbreq:
         """
         Get all the BuildRequires, the RPMs that provide them, the files they
         own and set both their access and modify timestamps to zero.
+        Make sure to touch each file only once.
         """
         def handle_file(path: str) -> None:
             try:
                 os.utime(self.buildroot.make_chroot_path(path), (0, 0))
+                self.touched_files.add(path)
             except FileNotFoundError:
                 pass
 
-        all_files = self.get_files(self.try_remove(provider
+        all_files = (path for path in self.get_files(self.try_remove(provider
             for providers in self.buildrequires_providers.values()
             for provider in providers
-        ))
+        )) if path not in self.touched_files)
 
         for _ in self.pool.map(handle_file, all_files):
             pass
@@ -348,6 +350,16 @@ class Unbreq:
 
         getLog().info("enabled unbreq plugin (earlyprebuild)")
 
+        # NOTE maybe find a better example file to touch to get an atime?
+        path = self.buildroot.make_chroot_path("/dev/null")
+        mockbuild.file_util.touch(path)
+        self.min_time = os.path.getatime(path)
+
+        self.mount_options = mockbuild.util.do(
+            ["/usr/bin/findmnt", "-n", "-o", "OPTIONS", "--target", self.buildroot.rootdir],
+            returnOutput = True,
+        ).rstrip().split(",")
+
     @traceLog()
     def _PostYumHook(self) -> None:
         """
@@ -364,36 +376,12 @@ class Unbreq:
         with self.do_with_chroot():
             for srpm in os.scandir(srpm_dir):
                 self.get_buildrequires(srpm.path)
-
-    @traceLog()
-    def _PostDepsHook(self) -> None:
-        """
-        At this point even dynamic BuildRequires have been generated.
-        """
-        if not self.enabled:
-            return
-
-        getLog().info("enabled unbreq plugin (postdeps)")
-
-        with self.do_with_chroot():
             self.buildrequires_providers = self.get_buildrequires_providers(self.buildrequires_deptype.keys())
-
-        # NOTE maybe find a better example file to touch to get an atime?
-        path = self.buildroot.make_chroot_path("/dev/null")
-        mockbuild.file_util.touch(path)
-        self.min_time = os.path.getatime(path)
-
-        self.mount_options = mockbuild.util.do(
-            ["/usr/bin/findmnt", "-n", "-o", "OPTIONS", "--target", self.buildroot.rootdir],
-            returnOutput = True,
-        ).rstrip().split(",")
-
-        if "relatime" in self.mount_options:
-            getLog().info(
-                "unbreq plugin: detected 'relatime' mount option, setting access times of files under %s to 0",
-                self.buildroot.rootdir
-            )
-            with self.do_with_chroot():
+            if "relatime" in self.mount_options:
+                getLog().info(
+                    "unbreq plugin: detected 'relatime' mount option, setting access times of files under %s to 0",
+                    self.buildroot.rootdir
+                )
                 self.set_br_files_am_time()
 
     @traceLog()
