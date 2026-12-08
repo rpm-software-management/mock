@@ -11,3 +11,7 @@ package manager run, so the files of the statically required packages are
 initialized before `%prep` and the files of dynamically required packages
 right after they are installed.  The plugin remembers which files were
 already handled and initializes each file only once.
+
+The `unbreq` plugin now remembers the packages, not the file paths, whose
+access/modification times were already initialized.  Files of a package that
+is upgraded during the build now have their times initialized as well.

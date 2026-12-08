@@ -77,7 +77,7 @@ class Unbreq:
                 f"`exclude_accessed_files` to be a list, but was {type(config_exclude_accessed_files)}"
             )
         self.exclude_accessed_files = [re.compile(r) for r in config_exclude_accessed_files]
-        self.touched_files: set[str] = set()
+        self.touched_packages: set[str] = set()
         self.accessed_files = AtimeDict()
         self.mount_options: list[str] = []
         self.rpm_files: dict[str, list[str]] = {}
@@ -311,22 +311,23 @@ class Unbreq:
         """
         Get all the BuildRequires, the RPMs that provide them, the files they
         own and set both their access and modify timestamps to zero.
-        Make sure to touch each file only once.
+        Make sure to touch the files of each package only once.  Files are tracked
+        by the package NVR so that an upgraded package gets its new files touched.
         """
         def handle_file(path: str) -> None:
             try:
                 os.utime(self.buildroot.make_chroot_path(path), (0, 0))
-                self.touched_files.add(path)
             except FileNotFoundError:
                 pass
 
-        all_files = (path for path in self.get_files(self.try_remove(provider
+        packages = self.try_remove(provider
             for providers in self.buildrequires_providers.values()
             for provider in providers
-        )) if path not in self.touched_files)
+        ).difference(self.touched_packages)
 
-        for _ in self.pool.map(handle_file, all_files):
+        for _ in self.pool.map(handle_file, self.get_files(packages)):
             pass
+        self.touched_packages.update(packages)
 
     @traceLog()
     def _EarlyPrebuildHook(self) -> None:
