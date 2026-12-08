@@ -20,3 +20,7 @@ The `unbreq` plugin now initializes the access/modification times of files
 on every filesystem not mounted with `noatime`, not only on `relatime` ones.
 Previously, on `strictatime` mounts, all installed `BuildRequires` appeared
 to be used.
+
+The `unbreq` plugin now works correctly when multiple SRPMs are built in a
+single Mock invocation.  The collected state is reset for each build and the
+plugin no longer runs while the chroot for the next build is initialized.

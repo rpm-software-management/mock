@@ -351,6 +351,11 @@ class Unbreq:
 
         getLog().info("enabled unbreq plugin (earlyprebuild)")
 
+        # The plugin instance is reused when building multiple SRPMs, but each build starts with a new chroot.
+        self.touched_packages.clear()
+        self.buildrequires_deptype.clear()
+        self.buildrequires_providers.clear()
+
         # NOTE maybe find a better example file to touch to get an atime?
         path = self.buildroot.make_chroot_path("/dev/null")
         mockbuild.file_util.touch(path)
@@ -393,7 +398,12 @@ class Unbreq:
         """
         Resolve accessed files to BuildRequires.
         """
-        if not self.enabled or self.buildroot.state.result != "success":
+        # Disable the plugin until the next build so that the postyum hook does not run while the chroot for the
+        # next SRPM is being initialized.
+        enabled = self.enabled
+        self.enabled = False
+
+        if not enabled or self.buildroot.state.result != "success":
             return
 
         getLog().info("enabled unbreq plugin (postbuild)")
