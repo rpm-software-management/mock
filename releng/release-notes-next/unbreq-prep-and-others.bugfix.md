@@ -28,3 +28,7 @@ plugin no longer runs while the chroot for the next build is initialized.
 An error in the `unbreq` plugin after a package manager run no longer hides
 the original package manager error or aborts the build; the plugin is
 disabled for the rest of the build instead.
+
+The `unbreq` plugin no longer repeats its package queries after a package
+manager run that changed neither the installed packages nor the set of
+`BuildRequires`, which speeds up builds with the plugin enabled.

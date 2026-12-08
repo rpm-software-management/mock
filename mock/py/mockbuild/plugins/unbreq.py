@@ -78,6 +78,7 @@ class Unbreq:
             )
         self.exclude_accessed_files = [re.compile(r) for r in config_exclude_accessed_files]
         self.touched_packages: set[str] = set()
+        self.last_state: Optional[tuple[frozenset[str], frozenset[str]]] = None
         self.accessed_files = AtimeDict()
         self.mount_options: list[str] = []
         self.rpm_files: dict[str, list[str]] = {}
@@ -353,6 +354,7 @@ class Unbreq:
 
         # The plugin instance is reused when building multiple SRPMs, but each build starts with a new chroot.
         self.touched_packages.clear()
+        self.last_state = None
         self.buildrequires_deptype.clear()
         self.buildrequires_providers.clear()
 
@@ -376,6 +378,14 @@ class Unbreq:
         with self.do_with_chroot():
             for srpm in os.scandir(srpm_dir):
                 self.get_buildrequires(srpm.path)
+            # Skip the expensive queries if neither the BuildRequires nor the installed packages changed
+            # since the previous invocation, e.g. after a package manager run that installed nothing new.
+            state = (
+                frozenset(self.buildrequires_deptype),
+                frozenset(self.check_output([*self.rpm_command, "-qa"]).splitlines()),
+            )
+            if state == self.last_state:
+                return
             self.buildrequires_providers = self.get_buildrequires_providers(self.buildrequires_deptype.keys())
             # Without `noatime` the access times of installed files are either not updated on access (`relatime`)
             # or equal to the installation time, which is later than `self.min_time` (`strictatime`).
@@ -386,6 +396,7 @@ class Unbreq:
                     self.buildroot.rootdir, ",".join(self.mount_options)
                 )
                 self.set_br_files_am_time()
+            self.last_state = state
 
     @traceLog()
     def _PostYumHook(self) -> None:
