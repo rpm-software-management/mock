@@ -55,9 +55,12 @@ Requires: %{name}-filesystem = %{version}-%{release}
 # This is still preferred package providing 'mock-configs'
 Suggests: mock-core-configs
 
-Requires: systemd
+# Only Requires systemd if running a distro kernel
+# Running on a container cannot use isolation=nspawn and will fallback to isolation=simple
+# See also https://github.com/rpm-software-management/mock/issues/1559
+Requires: (systemd if kernel-core-uname-r)
 %if 0%{?fedora} || 0%{?rhel}
-Requires: systemd-container
+Requires: (systemd-container if kernel-core-uname-r)
 %endif
 Requires: coreutils
 %if 0%{?fedora}
