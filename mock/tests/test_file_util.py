@@ -2,6 +2,7 @@
 """Providing a pytests for file_util module"""
 
 import os
+import resource
 import shutil
 import stat
 import errno
@@ -285,14 +286,14 @@ class TestRmtree:
         original_remove = os.remove
         retries = 10 * 2 + 2
 
-        def fake_remove(path):
+        def fake_remove(path, *, dir_fd=None):
             nonlocal retries
-            if path == str(temp_dir / "file.txt") and retries:
+            if os.path.basename(path) == "file.txt" and retries:
                 retries -= 1
                 if retries < 12:
                     raise OSError(errno.EBUSY, "tst EBUSY", path)
                 return
-            original_remove(path)
+            original_remove(path, dir_fd=dir_fd)
 
         with patch("os.remove", fake_remove):
             # Patch time.sleep to avoid long waits during retry
@@ -305,51 +306,73 @@ class TestRmtree:
 
             assert not temp_dir.exists()
 
-    # TODO: Support of path > PATH_MAX not yet implemented
-    # def test_rmtree_long_path(self, temp_dir):
-    #     """Check for directory tree deeper than PATH_MAX."""
-    #     path_max = os.pathconf(temp_dir, "PC_PATH_MAX")
-    #     if path_max < 3:
-    #         pytest.skip(f"to short PATH_MAX: {path_max}")
-    #     name_max = os.pathconf(temp_dir, "PC_NAME_MAX")
-    #     if name_max < 1:
-    #         pytest.skip(f"to short NAME_MAX: {name_max}")
-    #
-    #     dir_name = "d" * name_max
-    #
-    #     # Create a deep directory tree
-    #     def create_dir_tree(current, min_length):
-    #         current_fd = os.open(str(current), os.O_RDONLY)
-    #         while len(str(current)) <= min_length:
-    #             current = current / dir_name
-    #             os.mkdir(dir_name, dir_fd=current_fd)
-    #             new_fd = os.open(dir_name, os.O_RDONLY, dir_fd=current_fd)
-    #             os.close(current_fd)
-    #             current_fd = new_fd
-    #         with os.fdopen(os.open("file.txt", os.O_WRONLY | os.O_CREAT, dir_fd=current_fd), "w") as fd:
-    #             fd.write("data")
-    #         os.close(current_fd)
-    #
-    #     try:
-    #         create_dir_tree(temp_dir, path_max)
-    #         file_util.rmtree(str(temp_dir))
-    #         assert not temp_dir.exists()
-    #
-    #         temp_dir.mkdir()
-    #         # Not all envs support so long path
-    #         islonglongpath = True
-    #         try:
-    #             create_dir_tree(temp_dir, path_max * 3)
-    #         except OSError as e:
-    #             if e.errno != errno.ENAMETOOLONG:
-    #                 raise
-    #             islonglongpath = False
-    #         if islonglongpath:
-    #             file_util.rmtree(str(temp_dir))
-    #             assert not temp_dir.exists()
-    #     finally:
-    #         if temp_dir.exists():
-    #             shutil.rmtree(str(temp_dir))
+    def test_rmtree_long_path(self, temp_dir):
+        """Check for directory tree deeper than PATH_MAX."""
+        path_max = os.pathconf(str(temp_dir), "PC_PATH_MAX")
+        if path_max < 3:
+            pytest.skip(f"to short PATH_MAX: {path_max}")
+        name_max = os.pathconf(str(temp_dir), "PC_NAME_MAX")
+        if name_max < 1:
+            pytest.skip(f"to short NAME_MAX: {name_max}")
+
+        dir_name = "d" * name_max
+
+        # Create a deep directory tree
+        def create_dir_tree(current, min_length):
+            current_fd = os.open(str(current), os.O_RDONLY)
+            try:
+                while len(str(current)) <= min_length:
+                    current = current / dir_name
+                    os.mkdir(dir_name, dir_fd=current_fd)
+                    new_fd = os.open(dir_name, os.O_RDONLY, dir_fd=current_fd)
+                    os.close(current_fd)
+                    current_fd = new_fd
+                file_fd = os.open("file.txt", os.O_WRONLY | os.O_CREAT, dir_fd=current_fd)
+                with os.fdopen(file_fd, "w") as fd:
+                    fd.write("data")
+            finally:
+                os.close(current_fd)
+
+        try:
+            create_dir_tree(temp_dir, path_max)
+            file_util.rmtree(str(temp_dir))
+            assert not temp_dir.exists()
+
+            temp_dir.mkdir()
+            # Not all envs support so long path
+            islonglongpath = True
+            try:
+                create_dir_tree(temp_dir, path_max * 3)
+            except OSError as e:
+                if e.errno != errno.ENAMETOOLONG:
+                    raise
+                islonglongpath = False
+            if islonglongpath:
+                file_util.rmtree(str(temp_dir))
+                assert not temp_dir.exists()
+        finally:
+            if temp_dir.exists():
+                shutil.rmtree(str(temp_dir))
+
+    def test_rmtree_many_levels(self, temp_dir):
+        """Check that recursion does not hold one descriptor per level."""
+        current = temp_dir
+        for _ in range(600):
+            current = current / "d"
+            current.mkdir()
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, 64), hard))
+        except (ValueError, OSError):
+            pytest.skip("cannot lower RLIMIT_NOFILE")
+
+        try:
+            file_util.rmtree(str(temp_dir))
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+        assert not temp_dir.exists()
 
     def test_rmtree_symlink_out(self, temp_dir):
         """Check if symlink targets are save."""
@@ -374,3 +397,55 @@ class TestRmtree:
         assert (temp_dir / "keepdir empty").exists()
         assert (temp_dir / "keepdir").exists()
         assert (temp_dir / "keepdir" / "file.txt").exists()
+
+    def test_rmtree_symlink_race(self, temp_dir):
+        """A directory replaced by a symlink before opening must not be followed."""
+        tree = temp_dir / "tree"
+        target = temp_dir / "target"
+        tree.mkdir()
+        target.mkdir()
+        (target / "keep.txt").write_text("keep")
+        child = tree / "child"
+        child.mkdir()
+
+        original_open = os.open
+
+        def racing_open(path, flags, mode=0o777, *, dir_fd=None):
+            if path == "child":
+                os.rmdir(path)
+                os.symlink(target, path)
+            return original_open(path, flags, mode, dir_fd=dir_fd)
+
+        with patch("os.open", racing_open):
+            with pytest.raises(OSError) as excinfo:
+                file_util.rmtree(str(tree))
+
+        assert excinfo.value.errno == errno.ENOTDIR
+        assert (target / "keep.txt").exists()
+
+    def test_rmtree_moved_ancestor(self, temp_dir):
+        """Moving a directory during removal must abort instead of guessing."""
+        tree = temp_dir / "tree"
+        other = temp_dir / "other"
+        tree.mkdir()
+        other.mkdir()
+        child = tree / "child"
+        child.mkdir()
+        moved = other / "child"
+
+        original_listdir = os.listdir
+
+        def moving_listdir(path="."):
+            if path == "." and os.path.samefile(".", str(child)):
+                os.rename(str(child), str(moved))
+            return original_listdir(path)
+
+        try:
+            with patch("os.listdir", moving_listdir):
+                with pytest.raises(OSError) as excinfo:
+                    file_util.rmtree(str(tree))
+        finally:
+            shutil.rmtree(str(moved), ignore_errors=True)
+            shutil.rmtree(str(tree), ignore_errors=True)
+
+        assert excinfo.value.errno == errno.ESTALE
