@@ -29,7 +29,6 @@ class AtimeDict(dict):
     """
     A caching lazy dictionary mapping file paths to their access time.
     """
-
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.lock = Lock()
@@ -56,7 +55,6 @@ class Unbreq:
     BuildRequires fields whose files were not accessed as potentially
     unnecessary.
     """
-
     # pylint: disable=too-many-instance-attributes
     @traceLog()
     def __init__(self, plugins, conf, buildroot) -> None:
@@ -79,6 +77,8 @@ class Unbreq:
                 f"`exclude_accessed_files` to be a list, but was {type(config_exclude_accessed_files)}"
             )
         self.exclude_accessed_files = [re.compile(r) for r in config_exclude_accessed_files]
+        self.touched_packages: set[str] = set()
+        self.last_state: Optional[tuple[frozenset[str], frozenset[str]]] = None
         self.accessed_files = AtimeDict()
         self.mount_options: list[str] = []
         self.rpm_files: dict[str, list[str]] = {}
@@ -88,7 +88,6 @@ class Unbreq:
 
         plugins.add_hook("earlyprebuild", self._EarlyPrebuildHook)
         plugins.add_hook("postyum", self._PostYumHook)
-        plugins.add_hook("postdeps", self._PostDepsHook)
         plugins.add_hook("postbuild", self._PostBuildHook)
 
     @traceLog()
@@ -183,7 +182,6 @@ class Unbreq:
         be removed. A BuildRequires field may end up not being provided by any
         installed RPM when using `if` booleans.
         """
-
         result: set[str] = set()
         packages = list(packages)
         if len(packages) != 0:
@@ -208,7 +206,6 @@ class Unbreq:
         Each BR can be provided by multiple installed RPMs but we try to
         minimize it.
         """
-
         # Get both the mapping and the reverse mapping between each
         # BuildRequires field and the RPMs that provide it.
         br_providers: dict[str, list[str]] = {}
@@ -315,6 +312,8 @@ class Unbreq:
         """
         Get all the BuildRequires, the RPMs that provide them, the files they
         own and set both their access and modify timestamps to zero.
+        Make sure to touch the files of each package only once.  Files are tracked
+        by the package NVR so that an upgraded package gets its new files touched.
         """
         def handle_file(path: str) -> None:
             try:
@@ -322,19 +321,20 @@ class Unbreq:
             except FileNotFoundError:
                 pass
 
-        all_files = self.get_files(self.try_remove(
-            provider for providers in self.buildrequires_providers.values() for provider in providers
-        ))
+        packages = self.try_remove(provider
+            for providers in self.buildrequires_providers.values()
+            for provider in providers
+        ).difference(self.touched_packages)
 
-        for _ in self.pool.map(handle_file, all_files):
+        for _ in self.pool.map(handle_file, self.get_files(packages)):
             pass
+        self.touched_packages.update(packages)
 
     @traceLog()
     def _EarlyPrebuildHook(self) -> None:
         """
         Initialize some chroot attributes.
         """
-
         if self.buildroot.pkg_manager.name == "dnf5":
             self.enabled = True
         elif self.buildroot.pkg_manager.name == "dnf4":
@@ -352,6 +352,52 @@ class Unbreq:
 
         getLog().info("enabled unbreq plugin (earlyprebuild)")
 
+        # The plugin instance is reused when building multiple SRPMs, but each build starts with a new chroot.
+        self.touched_packages.clear()
+        self.last_state = None
+        self.buildrequires_deptype.clear()
+        self.buildrequires_providers.clear()
+
+        # NOTE maybe find a better example file to touch to get an atime?
+        path = self.buildroot.make_chroot_path("/dev/null")
+        mockbuild.file_util.touch(path)
+        self.min_time = os.path.getatime(path)
+
+        self.mount_options = mockbuild.util.do(
+            ["/usr/bin/findmnt", "-n", "-o", "OPTIONS", "--target", self.buildroot.rootdir],
+            returnOutput = True,
+        ).rstrip().split(",")
+
+    @traceLog()
+    def collect_buildrequires_and_reset_times(self) -> None:
+        """
+        Collect BuildRequires from the SRPMs in the chroot, find their providers
+        and reset the a/m-times of the files owned by them.
+        """
+        srpm_dir = self.buildroot.make_chroot_path(self.buildroot.builddir, "SRPMS")
+        with self.do_with_chroot():
+            for srpm in os.scandir(srpm_dir):
+                self.get_buildrequires(srpm.path)
+            # Skip the expensive queries if neither the BuildRequires nor the installed packages changed
+            # since the previous invocation, e.g. after a package manager run that installed nothing new.
+            state = (
+                frozenset(self.buildrequires_deptype),
+                frozenset(self.check_output([*self.rpm_command, "-qa"]).splitlines()),
+            )
+            if state == self.last_state:
+                return
+            self.buildrequires_providers = self.get_buildrequires_providers(self.buildrequires_deptype.keys())
+            # Without `noatime` the access times of installed files are either not updated on access (`relatime`)
+            # or equal to the installation time, which is later than `self.min_time` (`strictatime`).
+            # Resetting them makes the comparison with `self.min_time` meaningful in both cases.
+            if "noatime" not in self.mount_options:
+                getLog().info(
+                    "unbreq plugin: setting access times of files under %s to 0 (mount options: %s)",
+                    self.buildroot.rootdir, ",".join(self.mount_options)
+                )
+                self.set_br_files_am_time()
+            self.last_state = state
+
     @traceLog()
     def _PostYumHook(self) -> None:
         """
@@ -364,48 +410,25 @@ class Unbreq:
 
         getLog().info("enabled unbreq plugin (postyum)")
 
-        srpm_dir = self.buildroot.make_chroot_path(self.buildroot.builddir, "SRPMS")
-        with self.do_with_chroot():
-            for srpm in os.scandir(srpm_dir):
-                self.get_buildrequires(srpm.path)
-
-    @traceLog()
-    def _PostDepsHook(self) -> None:
-        """
-        At this point even dynamic BuildRequires have been generated.
-        """
-        if not self.enabled:
-            return
-
-        getLog().info("enabled unbreq plugin (postdeps)")
-
-        with self.do_with_chroot():
-            self.buildrequires_providers = self.get_buildrequires_providers(self.buildrequires_deptype.keys())
-
-        # NOTE maybe find a better example file to touch to get an atime?
-        path = self.buildroot.make_chroot_path("/dev/null")
-        mockbuild.file_util.touch(path)
-        self.min_time = os.path.getatime(path)
-
-        self.mount_options = mockbuild.util.do(
-            ["/usr/bin/findmnt", "-n", "-o", "OPTIONS", "--target", self.buildroot.rootdir],
-            returnOutput = True,
-        ).rstrip().split(",")
-
-        if "relatime" in self.mount_options:
-            getLog().info(
-                "unbreq plugin: detected 'relatime' mount option, setting access times of files under %s to 0",
-                self.buildroot.rootdir
-            )
-            with self.do_with_chroot():
-                self.set_br_files_am_time()
+        # This hook runs in a `finally` block of the package manager execution, an exception raised here would hide
+        # the original error.  Disable the plugin instead because its results would be incomplete.
+        try:
+            self.collect_buildrequires_and_reset_times()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            getLog().warning("unbreq plugin: disabled because of an error in the postyum hook: %s", exc)
+            self.enabled = False
 
     @traceLog()
     def _PostBuildHook(self) -> None:
         """
         Resolve accessed files to BuildRequires.
         """
-        if not self.enabled or self.buildroot.state.result != "success":
+        # Disable the plugin until the next build so that the postyum hook does not run while the chroot for the
+        # next SRPM is being initialized.
+        enabled = self.enabled
+        self.enabled = False
+
+        if not enabled or self.buildroot.state.result != "success":
             return
 
         getLog().info("enabled unbreq plugin (postbuild)")
